@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-multipart
+psycopg[binary]
+pika
+tenacity
+rapidfuzz
+openai
+faker
+pytest
