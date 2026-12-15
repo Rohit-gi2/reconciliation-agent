@@ -1,13 +1,13 @@
 x-backend-env: &backend-env
-  DATABASE_URL: postgresql://recon:recon@postgres:5432/recon
-  RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+  DATABASE_URL: "postgresql://recon:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/recon"
+  RABBITMQ_URL: "amqp://recon:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/%2F"
 
 services:
   postgres:
     image: postgres:16
     environment:
       POSTGRES_USER: recon
-      POSTGRES_PASSWORD: recon
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: recon
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -19,6 +19,9 @@ services:
 
   rabbitmq:
     image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: recon
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
