@@ -42,3 +42,8 @@ Run this demo locally with generated data. The UI and API listen on localhost, a
 To try Gemini, set `ENABLE_LLM=true` and add your key as `GEMINI_API_KEY` in `.env`. Rebuild the worker with `docker compose up -d --build worker` and upload a fresh demo CSV.
 
 Compose passes the key only to the worker. Gemini receives match scores, amount ratios, date offsets, and temporary candidate numbers. Keep `.env` private.
+
+## Planned features
+
+- **Retrieval-augmented generation (RAG):** Look up relevant review policies so Gemini can explain flagged payments, such as partial payments, bank fees, and duplicates.
+- **Model Context Protocol (MCP):** Add a read-only tool that lets an external assistant check reconciliation summaries.
