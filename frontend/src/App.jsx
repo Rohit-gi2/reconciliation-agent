@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
 const money = (n) => Number(n).toLocaleString("en-US", { style: "currency", currency: "USD" });
@@ -146,6 +146,7 @@ function AuditLog() {
 export default function App() {
   const [tab, setTab] = useState("review");
   const [notice, setNotice] = useState("");
+  const fileInput = useRef(null);
 
   const upload = async (e) => {
     const file = e.target.files[0];
@@ -166,10 +167,11 @@ export default function App() {
           <h1>Reconciliation review</h1>
           <p>Check each suggested match between bank transactions and invoices.</p>
         </div>
-        <label className="btn">
-          Upload transaction receipt
-          <input type="file" accept=".csv" onChange={upload} hidden />
-        </label>
+        <div className="upload-actions">
+          <button type="button" onClick={() => fileInput.current?.click()}>Upload bank CSV</button>
+          <a href={`${import.meta.env.BASE_URL}sample-bank-transactions.csv`} download>Download sample CSV</a>
+          <input ref={fileInput} type="file" accept=".csv" onChange={upload} hidden />
+        </div>
       </header>
       <nav aria-label="Sections">
         {[["review", "Review"], ["summary", "Summary"], ["audit", "Audit log"]].map(([id, label]) => (
