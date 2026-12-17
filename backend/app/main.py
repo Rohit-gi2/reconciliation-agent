@@ -107,14 +107,15 @@ def decide(sid: int, body: Decision) -> dict[str, bool]:
         if suggestion is None:
             raise HTTPException(404, "Suggestion not found or already decided")
         if body.decision == "approved":
-            paid_invoice_id = session.execute(
-                update(Invoice)
-                .where(Invoice.id == suggestion.invoice_id, Invoice.status == "open")
-                .values(status="paid")
-                .returning(Invoice.id)
-            ).scalar_one_or_none()
-            if paid_invoice_id is None:
+            invoice = session.get(Invoice, suggestion.invoice_id, with_for_update=True)
+            if invoice is None or invoice.status != "open":
                 raise HTTPException(409, "Invoice is already paid. Reject or flag this suggestion.")
+            payment_amount = session.execute(
+                select(Transaction.amount).where(Transaction.id == suggestion.transaction_id)
+            ).scalar_one()
+            if payment_amount < invoice.amount:
+                raise HTTPException(409, "Payment is less than the invoice amount. Flag it for review.")
+            invoice.status = "paid"
         session.execute(
             update(Suggestion)
             .where(Suggestion.id == sid)
