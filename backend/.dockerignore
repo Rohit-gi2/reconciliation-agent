@@ -3,5 +3,7 @@
 !requirements.txt
 !app/
 !app/*.py
+!app/policies/
+!app/policies/*.md
 !tests/
 !tests/*.py

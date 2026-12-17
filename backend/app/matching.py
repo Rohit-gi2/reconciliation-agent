@@ -104,12 +104,14 @@ def fuzzy_match(tx: TransactionRow, invoices: list[InvoiceRow]) -> MatchResult |
     return best
 
 
-def llm_match(tx: TransactionRow, candidates: list[InvoiceRow]) -> MatchResult | None:
-    suggestion = suggest_with_llm(tx, candidates)
+def llm_match(
+    tx: TransactionRow, candidates: list[InvoiceRow], reserved_invoice_ids: set[int]
+) -> MatchResult | None:
+    suggestion = suggest_with_llm(tx, candidates, reserved_invoice_ids)
     if suggestion is None:
         return None
-    invoice, confidence = suggestion
-    return invoice, round(confidence, 2), "llm", "AI selected this invoice from the local shortlist."
+    invoice, confidence, reason = suggestion
+    return invoice, round(confidence, 2), "llm", reason
 
 
 def run_matching() -> int:
@@ -145,7 +147,7 @@ def run_matching() -> int:
         for tx in transactions:
             candidates = [i for i in invoices if (tx["id"], i["id"]) not in rejected]
             result = (exact_match(tx, candidates) or fuzzy_match(tx, candidates)
-                      or llm_match(tx, candidates))
+                      or llm_match(tx, candidates, taken))
             if result is None:
                 transactions_by_id[tx["id"]].status = "unresolved"
                 audit(session, "system", "unresolved", "transaction", tx["id"],

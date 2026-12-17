@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+from collections.abc import Set
 from typing import cast
 
 from openai import OpenAI, OpenAIError
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 from rapidfuzz import fuzz, utils
 
 from .models import InvoiceRow, TransactionRow
+from .policy_lookup import retrieve_policy
 
 log = logging.getLogger("llm")
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -23,7 +25,7 @@ TOOLS: list[ChatCompletionToolParam] = [{
     "type": "function",
     "function": {
         "name": "list_candidates",
-        "description": "List the precomputed match evidence for this payment.",
+        "description": "List the precomputed match evidence and relevant review policies.",
     },
 }]
 
@@ -31,6 +33,7 @@ TOOLS: list[ChatCompletionToolParam] = [{
 class LlmSuggestion(BaseModel):
     candidate: int | None = Field(strict=True)
     confidence: float = Field(ge=0, le=1, strict=True)
+    explanation: str = Field(default="", max_length=400)
 
 
 def candidate_evidence(
@@ -62,8 +65,8 @@ def candidate_evidence(
 
 
 def suggest_with_llm(
-    tx: TransactionRow, invoices: list[InvoiceRow]
-) -> tuple[InvoiceRow, float] | None:
+    tx: TransactionRow, invoices: list[InvoiceRow], reserved_invoice_ids: Set[int] = frozenset(),
+) -> tuple[InvoiceRow, float, str] | None:
     api_key = os.getenv("GEMINI_API_KEY")
     if os.getenv("ENABLE_LLM") != "true" or not api_key:
         return None
@@ -71,12 +74,23 @@ def suggest_with_llm(
     shortlist, features = candidate_evidence(tx, invoices)
     if not shortlist:
         return None
+    policies = [
+        retrieve_policy(invoice["amount"] - tx["amount"], invoice["id"] in reserved_invoice_ids)
+        for invoice in shortlist
+    ]
+    evidence = [
+        {**feature, "review_policy": policy}
+        for feature, policy in zip(features, policies, strict=True)
+    ]
 
     messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": (
             "Use list_candidates to compare proposed invoice matches. "
             "If the evidence is insufficient, return a null candidate. "
-            'Return JSON: {"candidate": <number or null>, "confidence": <0 to 1>}.'
+            "When a candidate has a review policy, use it to explain what a reviewer should check. "
+            "Keep the explanation to one sentence and base it on the supplied evidence. "
+            'Return JSON: {"candidate": <number or null>, "confidence": <0 to 1>, '
+            '"explanation": "<one sentence>"}.'
         )},
         {"role": "user", "content": "Review the candidate evidence for this payment."},
     ]
@@ -100,7 +114,7 @@ def suggest_with_llm(
             ))
             messages.append({
                 "role": "tool", "tool_call_id": call.id,
-                "content": json.dumps({"candidates": features}),
+                "content": json.dumps({"candidates": evidence}),
             })
             response = client.chat.completions.create(
                 model=MODEL, messages=messages, response_format={"type": "json_object"},
@@ -114,4 +128,9 @@ def suggest_with_llm(
 
     if result.candidate is None or not 1 <= result.candidate <= len(shortlist):
         return None
-    return shortlist[result.candidate - 1], result.confidence
+    selected_index = result.candidate - 1
+    policy = policies[selected_index]
+    reason = result.explanation.strip() or "AI selected this invoice from the local shortlist."
+    if policy is not None:
+        reason = f"{reason} Policy: {policy['source']}."
+    return shortlist[selected_index], result.confidence, reason
