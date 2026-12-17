@@ -10,8 +10,10 @@ from decimal import Decimal
 from typing import TypedDict
 
 from faker import Faker
+from sqlalchemy import text
 
-from .db import conn
+from .db import session_scope
+from .orm_models import Invoice
 
 fake = Faker()
 Faker.seed(7)
@@ -103,11 +105,22 @@ def main() -> None:
             else:
                 seen_invoices.add(expected)
 
-    with conn() as c:
-        c.execute("TRUNCATE invoices, transactions, suggestions, audit_log RESTART IDENTITY CASCADE")
-        for v in invoices:
-            c.execute("INSERT INTO invoices (invoice_no, customer, amount, issue_date, due_date) "
-                      "VALUES (%s,%s,%s,%s,%s)", (v["no"], v["customer"], v["amount"], v["issue"], v["due"]))
+    with session_scope() as session:
+        session.execute(
+            text("TRUNCATE invoices, transactions, suggestions, audit_log RESTART IDENTITY CASCADE")
+        )
+        session.add_all(
+            [
+                Invoice(
+                    invoice_no=invoice["no"],
+                    customer=invoice["customer"],
+                    amount=invoice["amount"],
+                    issue_date=invoice["issue"],
+                    due_date=invoice["due"],
+                )
+                for invoice in invoices
+            ]
+        )
 
     with open("/data/bank_transactions.csv", "w", newline="") as f, \
          open("/data/ground_truth.csv", "w", newline="") as g:

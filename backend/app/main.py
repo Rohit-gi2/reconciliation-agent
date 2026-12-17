@@ -3,18 +3,19 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import pika
 from fastapi import APIRouter, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy import func, select, update
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from .db import DbRow, audit, conn
-from .models import StatusCountRow
+from .db import audit, session_scope
+from .orm_models import AuditLog, Invoice, Suggestion, Transaction
 
 app = FastAPI(title="Reconciliation API")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
@@ -64,19 +65,30 @@ async def bank_file(file: UploadFile = File(...)) -> dict[str, str]:
 
 
 @api.get("/suggestions")
-def suggestions(status: str = "pending") -> list[DbRow]:
-    with conn() as c:
-        return c.execute(
-            """SELECT s.id, s.method, s.confidence, s.reason, s.status,
-                      t.payer, t.amount AS tx_amount, t.tx_date, t.reference,
-                      i.invoice_no, i.customer, i.amount AS inv_amount, i.due_date
-               FROM suggestions s
-               JOIN transactions t ON t.id = s.transaction_id
-               JOIN invoices i ON i.id = s.invoice_id
-               WHERE s.status = %s
-               ORDER BY s.confidence ASC, s.id""",
-            (status,),
-        ).fetchall()
+def suggestions(status: str = "pending") -> list[dict[str, object]]:
+    statement = (
+        select(
+            Suggestion.id,
+            Suggestion.method,
+            Suggestion.confidence,
+            Suggestion.reason,
+            Suggestion.status,
+            Transaction.payer,
+            Transaction.amount.label("tx_amount"),
+            Transaction.tx_date,
+            Transaction.reference,
+            Invoice.invoice_no,
+            Invoice.customer,
+            Invoice.amount.label("inv_amount"),
+            Invoice.due_date,
+        )
+        .join(Transaction, Transaction.id == Suggestion.transaction_id)
+        .join(Invoice, Invoice.id == Suggestion.invoice_id)
+        .where(Suggestion.status == status)
+        .order_by(Suggestion.confidence.asc(), Suggestion.id)
+    )
+    with session_scope() as session:
+        return [dict(row) for row in session.execute(statement).mappings().all()]
 
 
 class Decision(BaseModel):
@@ -86,43 +98,70 @@ class Decision(BaseModel):
 
 @api.post("/suggestions/{sid}/decision")
 def decide(sid: int, body: Decision) -> dict[str, bool]:
-    with conn() as c:
-        s = c.execute("SELECT * FROM suggestions WHERE id=%s AND status='pending' FOR UPDATE",
-                      (sid,)).fetchone()
-        if not s:
+    with session_scope() as session:
+        suggestion = session.scalar(
+            select(Suggestion)
+            .where(Suggestion.id == sid, Suggestion.status == "pending")
+            .with_for_update()
+        )
+        if suggestion is None:
             raise HTTPException(404, "Suggestion not found or already decided")
         if body.decision == "approved":
-            paid_invoice = c.execute(
-                "UPDATE invoices SET status='paid' WHERE id=%s AND status='open' RETURNING id",
-                (s["invoice_id"],),
-            ).fetchone()
-            if paid_invoice is None:
+            paid_invoice_id = session.execute(
+                update(Invoice)
+                .where(Invoice.id == suggestion.invoice_id, Invoice.status == "open")
+                .values(status="paid")
+                .returning(Invoice.id)
+            ).scalar_one_or_none()
+            if paid_invoice_id is None:
                 raise HTTPException(409, "Invoice is already paid. Reject or flag this suggestion.")
-        c.execute("UPDATE suggestions SET status=%s, note=%s, decided_at=now() WHERE id=%s",
-                  (body.decision, body.note, sid))
+        session.execute(
+            update(Suggestion)
+            .where(Suggestion.id == sid)
+            .values(status=body.decision, note=body.note, decided_at=func.now())
+        )
         tx_status = {"approved": "matched", "rejected": "unmatched", "flagged": "flagged"}[body.decision]
-        c.execute("UPDATE transactions SET status=%s WHERE id=%s", (tx_status, s["transaction_id"]))
-        audit(c, "reviewer", body.decision, "suggestion", sid, body.note or "")
+        session.execute(
+            update(Transaction)
+            .where(Transaction.id == suggestion.transaction_id)
+            .values(status=tx_status)
+        )
+        audit(session, "reviewer", body.decision, "suggestion", sid, body.note or "")
     return {"ok": True}
 
 
 @api.get("/summary")
 def summary() -> dict[str, dict[str, object]]:
-    with conn() as c:
-        tx = cast(list[StatusCountRow], c.execute(
-            "SELECT status, count(*)::int AS n FROM transactions GROUP BY status"
-        ).fetchall())
-        sg = cast(list[StatusCountRow], c.execute(
-            "SELECT status, count(*)::int AS n FROM suggestions GROUP BY status"
-        ).fetchall())
-    return {"transactions": {r["status"]: r["n"] for r in tx},
-            "suggestions": {r["status"]: r["n"] for r in sg}}
+    with session_scope() as session:
+        tx = session.execute(
+            select(Transaction.status, func.count().label("n")).group_by(Transaction.status)
+        ).all()
+        sg = session.execute(
+            select(Suggestion.status, func.count().label("n")).group_by(Suggestion.status)
+        ).all()
+    return {
+        "transactions": {status: count for status, count in tx},
+        "suggestions": {status: count for status, count in sg},
+    }
 
 
 @api.get("/audit-log")
-def audit_log(limit: int = 200) -> list[DbRow]:
-    with conn() as c:
-        return c.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
+def audit_log(limit: int = 200) -> list[dict[str, object]]:
+    statement = (
+        select(
+            AuditLog.id,
+            AuditLog.ts,
+            AuditLog.actor,
+            AuditLog.action,
+            AuditLog.entity,
+            AuditLog.entity_id,
+            AuditLog.detail,
+        )
+        .order_by(AuditLog.id.desc())
+        .limit(limit)
+    )
+    with session_scope() as session:
+        return [dict(row) for row in session.execute(statement).mappings().all()]
 
 
 app.include_router(api)

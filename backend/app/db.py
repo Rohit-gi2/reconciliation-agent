@@ -1,29 +1,44 @@
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from functools import lru_cache
 
-import psycopg
-from psycopg.rows import dict_row
+from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.orm import Session, sessionmaker
 
-DbRow = dict[str, object]
-DbConnection = psycopg.Connection[DbRow]
+from .orm_models import AuditLog
 
 
-def conn() -> DbConnection:
-    """Use as `with conn() as c:` - commits on success, rolls back on error, then closes."""
-    connection = psycopg.Connection[DbRow].connect(
-        os.environ["DATABASE_URL"], row_factory=dict_row
-    )
-    return connection
+@lru_cache(maxsize=1)
+def _session_factory() -> sessionmaker[Session]:
+    url = make_url(os.environ["DATABASE_URL"]).set(drivername="postgresql+psycopg")
+    engine: Engine = create_engine(url)
+    return sessionmaker(bind=engine, expire_on_commit=False)
+
+
+@contextmanager
+def session_scope() -> Generator[Session, None, None]:
+    """Commit on success; roll back on error, then close the session."""
+    with _session_factory()() as session:
+        with session.begin():
+            yield session
 
 
 def audit(
-    connection: DbConnection,
+    session: Session,
     actor: str,
     action: str,
     entity: str,
     entity_id: int,
     detail: str = "",
 ) -> None:
-    connection.execute(
-        "INSERT INTO audit_log (actor, action, entity, entity_id, detail) VALUES (%s,%s,%s,%s,%s)",
-        (actor, action, entity, entity_id, detail),
+    session.add(
+        AuditLog(
+            actor=actor,
+            action=action,
+            entity=entity,
+            entity_id=entity_id,
+            detail=detail,
+        )
     )

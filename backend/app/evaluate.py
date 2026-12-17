@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from .db import conn
+from sqlalchemy import text
+
+from .db import session_scope
 from .models import EvaluationRow, PredictionRow
 
 GroundTruth = dict[int, str]
@@ -94,15 +96,14 @@ def calculate(
 
 def fetch_suggestions(source_file: str, approved_only: bool = False) -> Suggestions:
     status_filter = "AND s.status = 'approved'" if approved_only else ""
-    with conn() as connection:
-        rows = cast(list[EvaluationRow], connection.execute(
-            f"""SELECT DISTINCT ON (t.id)
+    statement = text(
+        f"""SELECT DISTINCT ON (t.id)
                        t.row_no, s.method, s.status, i.invoice_no
                 FROM transactions t
                 LEFT JOIN suggestions s ON s.transaction_id = t.id {status_filter}
                 LEFT JOIN invoices i ON i.id = s.invoice_id
-                WHERE t.source_file = %s
-                   OR right(t.source_file, length(%s)) = %s
+                WHERE t.source_file = :source_file
+                   OR right(t.source_file, length(:source_file)) = :source_file
                 ORDER BY t.id,
                          CASE s.status
                            WHEN 'approved' THEN 0
@@ -110,9 +111,17 @@ def fetch_suggestions(source_file: str, approved_only: bool = False) -> Suggesti
                            WHEN 'flagged' THEN 2
                            ELSE 3
                          END,
-                         s.id DESC NULLS LAST""",
-            (source_file, source_file, source_file),
-        ).fetchall())
+                         s.id DESC NULLS LAST"""
+    )
+    # Keep PostgreSQL DISTINCT ON here; its ordering determines the chosen suggestion per transaction.
+    with session_scope() as session:
+        rows = cast(
+            list[EvaluationRow],
+            session.execute(
+                statement,
+                {"source_file": source_file},
+            ).mappings().all(),
+        )
     return {row["row_no"]: row for row in rows}
 
 

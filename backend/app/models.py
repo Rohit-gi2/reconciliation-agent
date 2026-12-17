@@ -31,21 +31,3 @@ class PredictionRow(TypedDict):
 class EvaluationRow(PredictionRow):
     row_no: int
     status: str | None
-
-
-class IdRow(TypedDict):
-    id: int
-
-
-class InvoiceIdRow(TypedDict):
-    invoice_id: int
-
-
-class RejectedRow(TypedDict):
-    transaction_id: int
-    invoice_id: int
-
-
-class StatusCountRow(TypedDict):
-    status: str
-    n: int

@@ -4,20 +4,18 @@ import logging
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
-
 from rapidfuzz import fuzz, utils
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from .db import audit, conn
+from .db import audit, session_scope
 from .llm import suggest_with_llm
 from .models import (
-    IdRow,
-    InvoiceIdRow,
     InvoiceRow,
     MatchMethod,
-    RejectedRow,
     TransactionRow,
 )
+from .orm_models import Invoice, Suggestion, Transaction
 
 log = logging.getLogger("matching")
 TOLERANCE = Decimal("20.00")  # max amount difference for a fuzzy match (covers bank fees)
@@ -33,19 +31,48 @@ def _required_csv_value(row: dict[str, str | None], key: str) -> str:
     return value
 
 
+def _transaction_row(transaction: Transaction) -> TransactionRow:
+    return {
+        "id": transaction.id,
+        "tx_date": transaction.tx_date,
+        "payer": transaction.payer,
+        "amount": transaction.amount,
+        "reference": transaction.reference,
+    }
+
+
+def _invoice_row(invoice: Invoice) -> InvoiceRow:
+    return {
+        "id": invoice.id,
+        "invoice_no": invoice.invoice_no,
+        "customer": invoice.customer,
+        "amount": invoice.amount,
+        "due_date": invoice.due_date,
+    }
+
+
 def ingest(path: str | Path) -> None:
     """Load transactions from CSV (tx_date,payer,amount,reference). Safe to run twice on the same file."""
     name = Path(path).name
-    with open(path, newline="") as f, conn() as c:
+    with open(path, newline="") as f, session_scope() as session:
         for n, row in enumerate(csv.DictReader(f), start=1):
             tx_date = _required_csv_value(row, "tx_date")
             payer = _required_csv_value(row, "payer")
             amount = _required_csv_value(row, "amount")
             reference = row.get("reference") or None
-            c.execute(
-                """INSERT INTO transactions (tx_date, payer, amount, reference, source_file, row_no)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (source_file, row_no) DO NOTHING""",
-                (date.fromisoformat(tx_date), payer, Decimal(amount), reference, name, n),
+            session.execute(
+                pg_insert(Transaction)
+                .values(
+                    tx_date=date.fromisoformat(tx_date),
+                    payer=payer,
+                    amount=Decimal(amount),
+                    reference=reference,
+                    source_file=name,
+                    row_no=n,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[Transaction.source_file, Transaction.row_no]
+                )
             )
 
 
@@ -87,48 +114,62 @@ def llm_match(tx: TransactionRow, candidates: list[InvoiceRow]) -> MatchResult |
 
 def run_matching() -> int:
     created = 0
-    with conn() as c:
-        txs = cast(
-            list[TransactionRow],
-            c.execute("SELECT * FROM transactions WHERE status='unmatched' ORDER BY id").fetchall(),
+    with session_scope() as session:
+        transaction_entities = session.scalars(
+            select(Transaction)
+            .where(Transaction.status == "unmatched")
+            .order_by(Transaction.id)
+        ).all()
+        transactions = [_transaction_row(transaction) for transaction in transaction_entities]
+        transactions_by_id = {transaction.id: transaction for transaction in transaction_entities}
+        invoice_entities = session.scalars(
+            select(Invoice).where(Invoice.status == "open")
+        ).all()
+        invoices = [_invoice_row(invoice) for invoice in invoice_entities]
+        taken = set(
+            session.scalars(
+                select(Suggestion.invoice_id).where(
+                    Suggestion.status.in_(("pending", "approved"))
+                )
+            ).all()
         )
-        invoices = cast(
-            list[InvoiceRow], c.execute("SELECT * FROM invoices WHERE status='open'").fetchall()
-        )
-        taken_rows = cast(
-            list[InvoiceIdRow],
-            c.execute(
-                "SELECT invoice_id FROM suggestions WHERE status IN ('pending','approved')"
-            ).fetchall(),
-        )
-        taken = {row["invoice_id"] for row in taken_rows}
-        rejected_rows = cast(
-            list[RejectedRow],
-            c.execute(
-                "SELECT transaction_id, invoice_id FROM suggestions WHERE status='rejected'"
-            ).fetchall(),
-        )
-        rejected = {(row["transaction_id"], row["invoice_id"]) for row in rejected_rows}
+        rejected = {
+            (transaction_id, invoice_id)
+            for transaction_id, invoice_id in session.execute(
+                select(Suggestion.transaction_id, Suggestion.invoice_id).where(
+                    Suggestion.status == "rejected"
+                )
+            )
+        }
 
-        for tx in txs:
+        for tx in transactions:
             candidates = [i for i in invoices if (tx["id"], i["id"]) not in rejected]
             result = (exact_match(tx, candidates) or fuzzy_match(tx, candidates)
                       or llm_match(tx, candidates))
             if result is None:
-                c.execute("UPDATE transactions SET status='unresolved' WHERE id=%s", (tx["id"],))
-                audit(c, "system", "unresolved", "transaction", tx["id"], "No candidate invoice found")
+                transactions_by_id[tx["id"]].status = "unresolved"
+                audit(session, "system", "unresolved", "transaction", tx["id"],
+                      "No candidate invoice found")
                 continue
             inv, conf, method, reason = result
             if inv["id"] in taken:
                 method, conf = "duplicate", min(conf, 0.30)
                 reason = f"Invoice {inv['invoice_no']} already has a match: possible duplicate payment. {reason}"
-            row = cast(IdRow | None, c.execute(
-                """INSERT INTO suggestions (transaction_id, invoice_id, method, confidence, reason)
-                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
-                (tx["id"], inv["id"], method, conf, reason)).fetchone())
-            if row is not None:
-                c.execute("UPDATE transactions SET status='suggested' WHERE id=%s", (tx["id"],))
-                audit(c, method, "suggested", "suggestion", row["id"],
+            suggestion_id = session.execute(
+                pg_insert(Suggestion)
+                .values(
+                    transaction_id=tx["id"],
+                    invoice_id=inv["id"],
+                    method=method,
+                    confidence=conf,
+                    reason=reason,
+                )
+                .on_conflict_do_nothing()
+                .returning(Suggestion.id)
+            ).scalar_one_or_none()
+            if suggestion_id is not None:
+                transactions_by_id[tx["id"]].status = "suggested"
+                audit(session, method, "suggested", "suggestion", suggestion_id,
                       f"tx {tx['id']} -> {inv['invoice_no']} ({conf}): {reason}")
                 taken.add(inv["id"])
                 created += 1
