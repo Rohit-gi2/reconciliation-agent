@@ -7,5 +7,6 @@ pika
 tenacity
 rapidfuzz
 openai
+mcp>=2,<3
 faker
 pytest

@@ -131,7 +131,7 @@ def decide(sid: int, body: Decision) -> dict[str, bool]:
 
 
 @api.get("/summary")
-def summary() -> dict[str, dict[str, object]]:
+def summary() -> dict[str, dict[str, int]]:
     with session_scope() as session:
         tx = session.execute(
             select(Transaction.status, func.count().label("n")).group_by(Transaction.status)
